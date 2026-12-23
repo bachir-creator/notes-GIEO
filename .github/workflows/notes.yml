@@ -1,0 +1,184 @@
+name: Notes SchoolApp
+
+on:
+  workflow_dispatch:
+  schedule:
+    # toutes les 5 minutes, de 7h a 23h (heure UTC)
+    - cron: "2-59/5 7-22 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: notes
+
+jobs:
+  verifier:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Installer
+        run: pip install --quiet --break-system-packages playwright cryptography
+
+      - name: Verifier les notes
+        shell: python
+        env:
+          SCHOOLAPP_EMAIL: ${{ secrets.SCHOOLAPP_EMAIL }}
+          SCHOOLAPP_MDP: ${{ secrets.SCHOOLAPP_MDP }}
+          NTFY_SUJET: ${{ secrets.NTFY_SUJET }}
+        run: |
+          import base64, hashlib, json, os, shutil, sys, urllib.error, urllib.parse, urllib.request
+          from pathlib import Path
+          from cryptography.fernet import Fernet, InvalidToken
+          from playwright.sync_api import Error as ErreurNavigateur, sync_playwright
+
+          SITE = "https://schoolapp.ensam-umi.ac.ma"
+          FICHIER = Path("etat.txt")  # notes deja annoncees (sans leur valeur), chiffrees
+          MANUEL = os.environ.get("GITHUB_EVENT_NAME") != "schedule"
+
+          NOMS = {
+              "GIEO511": "Méthodes de RO pour l'industrie",
+              "GIEO512": "Apprentissage automatique",
+              "GIEO513": "Systems Analysis",
+              "GIEO521": "Méthodes de la Maintenance 4.0",
+              "GIEO522": "CND pour la qualité et la maintenance",
+              "GIEO523": "Design For X",
+              "GIEO531": "Supervision industrielle et RLI",
+              "GIEO532": "Usine du futur et Industrie 4.0",
+              "GIEO533": "Projet expertise",
+              "LE51": "Langue Anglaise",
+              "LE52": "Langue Française",
+              "PIFE-GIEO": "PIFE",
+              "PS5": "Employment Skills",
+              "TC511": "Gestion de Projets et GRH",
+              "TC512": "Technique Quantitative de Gestion",
+              "TC521": "Management Stratégique",
+              "TC522": "Contrôle de Gestion et Tableau de Bord",
+          }
+
+
+          def secret(nom):
+              return os.environ.get(nom, "").strip()
+
+
+          if not all(map(secret, ("SCHOOLAPP_EMAIL", "SCHOOLAPP_MDP", "NTFY_SUJET"))):
+              sys.exit("::error::Ajoute les secrets SCHOOLAPP_EMAIL, SCHOOLAPP_MDP et NTFY_SUJET")
+
+          # le depot est public : l'etat est chiffre avec le nom du sujet ntfy
+          coffre = Fernet(base64.urlsafe_b64encode(hashlib.sha256(secret("NTFY_SUJET").encode()).digest()))
+          try:
+              etat = json.loads(coffre.decrypt(FICHIER.read_bytes()))
+              premier_passage = False
+          except (FileNotFoundError, InvalidToken):
+              etat, premier_passage = {}, True
+          avant = json.dumps(etat, sort_keys=True)
+
+
+          def sauver():
+              if json.dumps(etat, sort_keys=True) != avant:
+                  FICHIER.write_bytes(coffre.encrypt(json.dumps(etat).encode()))
+
+
+          def envoyer(texte, annonce=None):
+              """Notification ntfy ; la toucher ouvre WhatsApp avec l'annonce deja ecrite."""
+              message = {"topic": secret("NTFY_SUJET"), "title": "Notes ENSAM", "message": texte}
+              if annonce:
+                  lien = "https://wa.me/?text=" + urllib.parse.quote(annonce)
+                  message["click"] = lien
+                  message["actions"] = [{"action": "view", "label": "Envoyer sur WhatsApp", "url": lien}]
+              requete = urllib.request.Request("https://ntfy.sh/", json.dumps(message).encode(),
+                                               {"Content-Type": "application/json"})
+              try:
+                  urllib.request.urlopen(requete, timeout=30).close()
+              except OSError as e:
+                  detail = f"code {e.code}" if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+                  sys.exit(f"::error::ntfy : {detail}, nouvel essai au prochain passage")
+
+
+          def lire_tableau():
+              """Renvoie les lignes du tableau des notes, ou None si la connexion est refusee."""
+              with sync_playwright() as p:
+                  nav = p.chromium.launch(executable_path=shutil.which("google-chrome"))
+                  page = nav.new_page()
+                  page.set_default_timeout(45000)
+                  page.goto(SITE + "/login")
+                  page.locator("input[type=password]").fill(secret("SCHOOLAPP_MDP"))
+                  page.get_by_placeholder("Email address").fill(secret("SCHOOLAPP_EMAIL"))
+                  with page.expect_navigation():
+                      page.get_by_role("button", name="Sign In").click()
+                  if page.locator("input[type=password]").count():
+                      return None
+                  page.goto(SITE + "/student/noteselem-encours")
+                  tableau = page.locator("table", has_text="CodeElem").first
+                  tableau.locator("tbody tr").first.wait_for()
+                  lignes = tableau.locator("tr").evaluate_all(
+                      "trs => trs.map(tr => [...tr.cells].map(c => c.innerText.trim()))")
+                  nav.close()
+                  return lignes
+
+
+          if premier_passage and not MANUEL:
+              print("::warning::Lance le bot une première fois à la main (Actions > Run workflow)")
+              sys.exit()
+          if etat.get("refus", 0) >= 2 and not MANUEL:
+              print("::warning::En pause : connexion refusée deux fois. Corrige les secrets puis relance à la main.")
+              sys.exit()
+
+          try:
+              lignes = lire_tableau()
+          except ErreurNavigateur as e:
+              print("::warning::Site injoignable ou page modifiée :", str(e).splitlines()[0])
+              sys.exit(1 if MANUEL else 0)
+
+          if lignes is None:
+              etat["refus"] = etat.get("refus", 0) + 1
+              if not premier_passage:
+                  sauver()
+                  if etat["refus"] == 2:
+                      envoyer("⚠️ SchoolApp refuse la connexion. Le bot est en pause : vérifie le mot de passe.")
+              sys.exit("::error::SchoolApp a refusé l'email ou le mot de passe")
+          etat.pop("refus", None)
+
+          entete = lignes[0]
+          publiees = {}
+          for ligne in lignes[1:]:
+              if len(ligne) != len(entete):
+                  continue
+              code, annee = ligne[0], ligne[1]
+              for colonne, valeur in zip(entete[2:], ligne[2:]):
+                  if valeur.strip("-– "):
+                      publiees[f"{annee}|{code}|{colonne}"] = (code, colonne)
+
+          deja = set(etat.get("annoncees", []))
+          par_matiere = {}
+          for cle, (code, colonne) in publiees.items():
+              if cle not in deja:
+                  par_matiere.setdefault(code, []).append(colonne)
+          liste = [f"{NOMS.get(code, code)} ({', '.join(cols)})" for code, cols in par_matiere.items()]
+
+          annonce = "\n".join(f"📢 La note de {m} est affichée sur SchoolApp" for m in liste)
+
+          if premier_passage:
+              texte = f"✅ Bot activé, {len(lignes) - 1} matières surveillées."
+              if liste:
+                  texte += "\nDéjà affichées : " + ", ".join(liste)
+              envoyer(texte, annonce)
+          elif liste:
+              envoyer(annonce, annonce)
+
+          etat["annoncees"] = sorted(deja | set(publiees))
+          sauver()
+          print("Vérification terminée")
+
+      - name: Memoriser
+        if: always()
+        run: |
+          [ -f etat.txt ] || exit 0
+          git add etat.txt
+          git diff --cached --quiet && exit 0
+          git config user.name "bot-notes"
+          git config user.email "bot-notes@users.noreply.github.com"
+          git commit -qm "Etat des notes"
+          git push -q
