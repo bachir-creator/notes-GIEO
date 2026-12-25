@@ -2,8 +2,13 @@ name: Notes SchoolApp
 
 on:
   workflow_dispatch:
+    inputs:
+      auto:
+        description: "Laisser vide (reserve a cron-job.org)"
+        required: false
+        default: ""
   schedule:
-    # toutes les 5 minutes, de 7h a 23h (heure UTC)
+    # secours seulement : GitHub saute beaucoup de ces lancements
     - cron: "2-59/5 7-22 * * *"
 
 permissions:
@@ -25,6 +30,7 @@ jobs:
       - name: Verifier les notes
         shell: python
         env:
+          AUTO: ${{ inputs.auto }}
           SCHOOLAPP_EMAIL: ${{ secrets.SCHOOLAPP_EMAIL }}
           SCHOOLAPP_MDP: ${{ secrets.SCHOOLAPP_MDP }}
           NTFY_SUJET: ${{ secrets.NTFY_SUJET }}
@@ -36,7 +42,7 @@ jobs:
 
           SITE = "https://schoolapp.ensam-umi.ac.ma"
           FICHIER = Path("etat.txt")  # notes deja annoncees (sans leur valeur), chiffrees
-          MANUEL = os.environ.get("GITHUB_EVENT_NAME") != "schedule"
+          MANUEL = os.environ.get("GITHUB_EVENT_NAME") != "schedule" and os.environ.get("AUTO") != "true"
 
           NOMS = {
               "GIEO511": "Méthodes de RO pour l'industrie",
